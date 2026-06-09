@@ -1,0 +1,29 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Chroma DB
+chroma_db/
+
+# Uploaded files
+uploads/
+
+# Database
+*.db
+*.sqlite
+
+# Claude
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db

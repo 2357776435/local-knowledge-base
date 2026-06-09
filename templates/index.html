@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>轻量知识库 · 私有部署</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="app">
+  <header>
+    <h1>📚 企业知识库</h1>
+    <div class="header-actions">
+      <span id="status-badge">启动中...</span>
+      <button class="btn-icon" onclick="openSettings()" title="LLM 设置">⚙️</button>
+    </div>
+  </header>
+
+  <main class="panels">
+    <!-- ========== 左侧：上传 ========== -->
+    <section class="panel" id="panel-upload">
+      <h2>📤 文档上传</h2>
+      <div id="dropzone"
+           ondragover="event.preventDefault(); this.classList.add('dragover')"
+           ondragleave="this.classList.remove('dragover')"
+           ondrop="onDrop(event)">
+        <div class="dropzone-icon">⬆</div>
+        <p>拖拽文件到此处<br><small>或点击选择文件</small></p>
+        <input type="file" id="file-input" multiple accept=".pdf,.docx,.xlsx,.xls,.csv,.txt,.md"
+               onchange="onFileSelect(this.files)" style="display:none">
+      </div>
+      <button class="btn" onclick="document.getElementById('file-input').click()">选择文件</button>
+
+      <div id="upload-progress" style="display:none">
+        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        <span id="progress-text">0%</span>
+      </div>
+
+      <div id="upload-log" class="log-box"></div>
+
+      <div class="upload-info">
+        <small>支持: PDF · Word · Excel · CSV · TXT · Markdown</small>
+        <small>单文件 ≤ 50MB | 自动去重 (MD5)</small>
+      </div>
+    </section>
+
+    <!-- ========== 中间：文档列表 ========== -->
+    <section class="panel" id="panel-docs">
+      <h2>📄 文档列表
+        <span class="badge" id="doc-count">0</span>
+        <button class="btn-sm" onclick="refreshDocs()" title="刷新">🔄</button>
+        <button class="btn-sm" onclick="reindexAll()" title="全量重建向量">🔄📊</button>
+      </h2>
+      <div id="doc-list" class="doc-list"></div>
+
+      <h3 style="margin-top:16px">📋 分片预览</h3>
+      <select id="chunk-select" onchange="loadChunks(this.value)">
+        <option value="">— 选择文档 —</option>
+      </select>
+      <div id="chunk-list" class="chunk-list">
+        <p class="empty-hint">选择文档后在此显示分片</p>
+      </div>
+    </section>
+
+    <!-- ========== 右侧：问答 ========== -->
+    <section class="panel" id="panel-qa">
+      <h2>💬 知识库问答</h2>
+      <div id="chat-box" class="chat-box">
+        <div class="msg system-msg">输入问题开始知识库检索问答 🧠</div>
+      </div>
+      <div id="sources-box" class="sources-box" style="display:none">
+        <strong>📎 引用来源:</strong>
+        <div id="sources-list"></div>
+      </div>
+      <div class="chat-input-row">
+        <input type="text" id="query-input" placeholder="输入问题..." onkeydown="if(event.key==='Enter') sendQuery()">
+        <button class="btn" onclick="sendQuery()">发送</button>
+        <button class="btn-sm" onclick="clearChat()" title="清空对话">🗑</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+// ==================== 状态 ====================
+let chatHistory = [];
+let isStreaming = false;
+
+// ==================== 文件上传 ====================
+function onDrop(e) {
+  e.preventDefault();
+  document.getElementById('dropzone').classList.remove('dragover');
+  onFileSelect(e.dataTransfer.files);
+}
+
+function onFileSelect(files) {
+  for (const file of files) {
+    uploadFile(file);
+  }
+}
+
+function uploadFile(file) {
+  const ext = '.' + file.name.split('.').pop().toLowerCase();
+  const allowed = ['.pdf','.docx','.xlsx','.xls','.csv','.txt','.md'];
+  if (!allowed.includes(ext)) {
+    addLog(`❌ ${file.name}：不支持的文件格式`, 'error');
+    return;
+  }
+
+  const progressBar = document.getElementById('upload-progress');
+  progressBar.style.display = 'flex';
+  updateProgress(0);
+
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload', true);
+
+  xhr.upload.onprogress = function(e) {
+    if (e.lengthComputable) {
+      updateProgress(Math.round(e.loaded / e.total * 100));
+    }
+  };
+
+  xhr.onload = function() {
+    updateProgress(100);
+    setTimeout(() => { progressBar.style.display = 'none'; }, 500);
+
+    const resp = JSON.parse(xhr.responseText);
+    if (xhr.status === 200) {
+      addLog(`✅ ${file.name} — ${resp.chunks} 个分片`, 'success');
+      refreshDocs();
+    } else if (xhr.status === 409) {
+      addLog(`⏭️ ${file.name} — ${resp.error}`, 'warn');
+    } else {
+      addLog(`❌ ${file.name} — ${resp.error || '上传失败'}`, 'error');
+    }
+  };
+
+  xhr.onerror = function() {
+    addLog(`❌ ${file.name} — 网络错误`, 'error');
+    progressBar.style.display = 'none';
+  };
+
+  xhr.send(formData);
+}
+
+function updateProgress(pct) {
+  document.getElementById('progress-fill').style.width = pct + '%';
+  document.getElementById('progress-text').textContent = pct + '%';
+}
+
+function addLog(msg, type) {
+  const log = document.getElementById('upload-log');
+  const div = document.createElement('div');
+  div.className = 'log-item log-' + (type || 'info');
+  div.textContent = msg;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  // 限 50 条
+  while (log.children.length > 50) log.removeChild(log.firstChild);
+}
+
+// ==================== 文档列表 ====================
+async function refreshDocs() {
+  const res = await fetch('/api/documents');
+  const docs = await res.json();
+  const list = document.getElementById('doc-list');
+  const select = document.getElementById('chunk-select');
+  document.getElementById('doc-count').textContent = docs.length;
+
+  // 列表
+  list.innerHTML = docs.map(d => `
+    <div class="doc-item">
+      <div class="doc-info">
+        <strong>${d.filename}</strong>
+        <span class="doc-meta">
+          ${(d.file_size / 1024).toFixed(1)}KB · ${d.doc_type} · ${d.chunk_count}块
+        </span>
+        <span class="doc-time">${d.created_at}</span>
+      </div>
+      <button class="btn-sm" onclick="deleteDoc('${d.doc_id}')">🗑</button>
+    </div>
+  `).join('');
+
+  // 下拉
+  select.innerHTML = '<option value="">— 选择文档 —</option>' +
+    docs.map(d => `<option value="${d.doc_id}">${d.filename} (${d.chunk_count}块)</option>`).join('');
+}
+
+async function deleteDoc(docId) {
+  if (!confirm('确认删除该文档及其向量？')) return;
+  await fetch(`/api/document/${docId}`, { method: 'DELETE' });
+  refreshDocs();
+  document.getElementById('chunk-list').innerHTML = '<p class="empty-hint">文档已删除</p>';
+}
+
+async function reindexAll() {
+  if (!confirm('将全量重建所有文档的向量索引，确认？')) return;
+  const btn = event.target; btn.disabled = true; btn.textContent = '⏳';
+  const res = await fetch('/api/reindex', { method: 'POST' });
+  const data = await res.json();
+  btn.disabled = false; btn.textContent = '🔄📊';
+  addLog(`🔁 全量重建完成：${data.total} 篇文档`, 'success');
+  refreshDocs();
+}
+
+// ==================== 分片预览 ====================
+async function loadChunks(docId) {
+  const container = document.getElementById('chunk-list');
+  if (!docId) {
+    container.innerHTML = '<p class="empty-hint">选择文档后在此显示分片</p>';
+    return;
+  }
+  container.innerHTML = '<p>加载中...</p>';
+  const res = await fetch(`/api/chunks/${docId}`);
+  const chunks = await res.json();
+  container.innerHTML = chunks.map(c => `
+    <div class="chunk-item">
+      <span class="chunk-index">#${c.index}</span>
+      <span class="chunk-text">${escapeHtml(c.text)}</span>
+    </div>
+  `).join('');
+}
+
+// ==================== 问答 ====================
+async function sendQuery() {
+  const input = document.getElementById('query-input');
+  const query = input.value.trim();
+  if (!query || isStreaming) return;
+
+  input.value = '';
+  isStreaming = true;
+
+  // 显示用户消息
+  appendMessage('user', query);
+  chatHistory.push({ q: query, a: '' });
+
+  // 显示 AI 消息占位
+  const msgDiv = appendMessage('assistant', '');
+  const contentDiv = msgDiv.querySelector('.msg-content');
+  const sourcesContainer = document.getElementById('sources-box');
+  const sourcesList = document.getElementById('sources-list');
+  sourcesContainer.style.display = 'none';
+
+  try {
+    const res = await fetch('/api/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        history: chatHistory.slice(-6, -1),
+      }),
+    });
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let answer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      const text = decoder.decode(value);
+      const lines = text.split('\n').filter(l => l.startsWith('data: '));
+
+      for (const line of lines) {
+        const dataStr = line.slice(6);
+        if (dataStr === '[DONE]') continue;
+
+        try {
+          const data = JSON.parse(dataStr);
+          if (data.type === 'sources') {
+            // 展示引用来源
+            if (data.sources && data.sources.length > 0) {
+              sourcesContainer.style.display = 'block';
+              sourcesList.innerHTML = data.sources.map(s => `<span class="source-tag">${escapeHtml(s)}</span>`).join('');
+            }
+          } else if (data.type === 'token') {
+            answer += data.token;
+            contentDiv.textContent = answer;
+          } else if (data.type === 'error') {
+            contentDiv.textContent = `错误: ${data.error}`;
+          }
+        } catch(e) {}
+      }
+    }
+
+    chatHistory[chatHistory.length - 1].a = answer;
+
+  } catch (e) {
+    contentDiv.textContent = `连接错误: ${e.message}`;
+  }
+
+  isStreaming = false;
+}
+
+function appendMessage(role, content) {
+  const box = document.getElementById('chat-box');
+  const div = document.createElement('div');
+  div.className = `msg ${role}-msg`;
+  div.innerHTML = `<div class="msg-label">${role === 'user' ? '🧑' : '🤖'}</div><div class="msg-content">${content || ''}</div>`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function clearChat() {
+  document.getElementById('chat-box').innerHTML = '<div class="msg system-msg">对话已清空，开始新提问 🧠</div>';
+  document.getElementById('sources-box').style.display = 'none';
+  chatHistory = [];
+}
+
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+// ==================== LLM 设置 ====================
+
+async function openSettings() {
+  const modal = document.getElementById('settings-modal');
+  modal.style.display = 'flex';
+  await loadSettingsForm();
+}
+
+function closeSettings() {
+  document.getElementById('settings-modal').style.display = 'none';
+}
+
+async function loadSettingsForm() {
+  try {
+    const res = await fetch('/api/settings');
+    const data = await res.json();
+    const cfg = data.config;
+    const presets = data.presets;
+
+    // 填充供应商下拉
+    const sel = document.getElementById('setting-provider');
+    sel.innerHTML = '<option value="">— 选择供应商 —</option>';
+    for (const [key, p] of Object.entries(presets)) {
+      sel.innerHTML += `<option value="${key}" ${key === cfg.provider ? 'selected' : ''}>${p.label}</option>`;
+    }
+
+    // 填充各字段
+    document.getElementById('setting-url').value = cfg.base_url || '';
+    document.getElementById('setting-key').value = cfg.api_key || '';
+    document.getElementById('setting-model').value = cfg.model || '';
+    document.getElementById('setting-temp').value = cfg.temperature ?? 0.3;
+    document.getElementById('setting-tokens').value = cfg.max_tokens ?? 4096;
+    document.getElementById('setting-result').textContent = '';
+  } catch (e) {
+    document.getElementById('setting-result').textContent = '加载失败: ' + e.message;
+  }
+}
+
+function onProviderChange() {
+  const sel = document.getElementById('setting-provider');
+  const provider = sel.value;
+  const presets = window.__llmPresets || {};
+
+  if (provider && presets[provider]) {
+    const p = presets[provider];
+    document.getElementById('setting-url').value = p.base_url || '';
+    document.getElementById('setting-model').value = p.default_model || '';
+  }
+}
+
+async function saveSettings() {
+  const btn = document.getElementById('setting-save-btn');
+  btn.disabled = true; btn.textContent = '保存中...';
+
+  const data = {
+    provider: document.getElementById('setting-provider').value,
+    base_url: document.getElementById('setting-url').value.trim(),
+    api_key: document.getElementById('setting-key').value.trim(),
+    model: document.getElementById('setting-model').value.trim(),
+    temperature: parseFloat(document.getElementById('setting-temp').value) || 0.3,
+    max_tokens: parseInt(document.getElementById('setting-tokens').value) || 4096,
+  };
+
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    const result = await res.json();
+    if (res.ok) {
+      document.getElementById('setting-result').textContent = '✅ 保存成功！将用于后续问答。';
+      // 更新 header
+      updateStatusBadge();
+    } else {
+      document.getElementById('setting-result').textContent = '❌ ' + (result.error || '保存失败');
+    }
+  } catch (e) {
+    document.getElementById('setting-result').textContent = '❌ ' + e.message;
+  }
+
+  btn.disabled = false; btn.textContent = '保存';
+}
+
+async function testConnection() {
+  const btn = document.getElementById('setting-test-btn');
+  btn.disabled = true; btn.textContent = '测试中...';
+  document.getElementById('setting-result').textContent = '';
+
+  const data = {
+    base_url: document.getElementById('setting-url').value.trim(),
+    api_key: document.getElementById('setting-key').value.trim(),
+    model: document.getElementById('setting-model').value.trim(),
+    temperature: 0.3,
+    max_tokens: 50,
+  };
+
+  try {
+    const payload = {
+      model: data.model,
+      messages: [{ role: 'user', content: '回复"你好"两个字' }],
+      stream: false,
+      temperature: data.temperature,
+      max_tokens: data.max_tokens,
+    };
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (!data.base_url.includes('11434')) {
+      headers['Authorization'] = 'Bearer ' + data.api_key;
+    }
+
+    const res = await fetch(data.base_url.replace(/\/+$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+
+    if (res.ok) {
+      const result = await res.json();
+      const reply = result.choices?.[0]?.message?.content || '(无回复)';
+      document.getElementById('setting-result').textContent = '✅ 连接成功！回复: ' + reply.slice(0, 50);
+    } else {
+      const text = await res.text();
+      document.getElementById('setting-result').textContent = '❌ ' + (text.slice(0, 200));
+    }
+  } catch (e) {
+    document.getElementById('setting-result').textContent = '❌ 连接失败: ' + e.message;
+  }
+
+  btn.disabled = false; btn.textContent = '测试连接';
+}
+
+// ==================== 初始化 ====================
+async function init() {
+  // 加载供应商预设保存到全局
+  try {
+    const res = await fetch('/api/settings');
+    const data = await res.json();
+    window.__llmPresets = data.presets || {};
+  } catch (e) {}
+
+  // 状态
+  updateStatusBadge();
+  refreshDocs();
+}
+
+async function updateStatusBadge() {
+  try {
+    const res = await fetch('/api/stats');
+    const data = await res.json();
+    document.getElementById('status-badge').textContent =
+      `运行中 · ${data.documents} 文档 · ${data.chunks} 分片 · ${data.llm_model}`;
+  } catch(e) {
+    document.getElementById('status-badge').textContent = '⚠ 连接失败';
+  }
+}
+
+init();
+
+// ==================== 设置弹窗（HTML） ====================
+(function() {
+  const div = document.createElement('div');
+  div.id = 'settings-modal';
+  div.className = 'modal-overlay';
+  div.style.display = 'none';
+  div.innerHTML = `
+    <div class="modal-box" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h2>⚙️ LLM 设置</h2>
+        <button class="btn-icon" onclick="closeSettings()" title="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <label>供应商</label>
+        <select id="setting-provider" onchange="onProviderChange()"></select>
+
+        <label>API 地址</label>
+        <input id="setting-url" type="url" placeholder="https://api.deepseek.com">
+
+        <label>API Key</label>
+        <input id="setting-key" type="password" placeholder="sk-...">
+
+        <label>模型名称</label>
+        <input id="setting-model" type="text" placeholder="deepseek-chat">
+
+        <div class="setting-row">
+          <div class="setting-field">
+            <label>温度 (Temperature)</label>
+            <input id="setting-temp" type="number" step="0.1" min="0" max="2" value="0.3">
+          </div>
+          <div class="setting-field">
+            <label>最大 Token</label>
+            <input id="setting-tokens" type="number" min="64" max="65536" value="4096">
+          </div>
+        </div>
+
+        <p id="setting-result" class="setting-result"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="setting-test-btn" class="btn" onclick="testConnection()">测试连接</button>
+        <button id="setting-save-btn" class="btn btn-primary" onclick="saveSettings()">保存</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(div);
+})();
+</script>
+</body>
+</html>
